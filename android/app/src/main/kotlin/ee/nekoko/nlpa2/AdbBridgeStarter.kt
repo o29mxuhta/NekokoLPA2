@@ -42,7 +42,7 @@ class AdbBridgeStarter {
             val uri = Uri.parse("content://$authority")
 
             val acquired = try {
-                context.contentResolver.call(uri, AdbBridgeProvider.METHOD_ACQUIRE, null, null)
+                callProvider(authority, AdbBridgeProvider.METHOD_ACQUIRE, null)
             } catch (e: Throwable) {
                 fail("Could not reach the app. Is it installed and open? (${e.message})", 2)
             }
@@ -72,12 +72,7 @@ class AdbBridgeStarter {
             }
 
             val answer = try {
-                context.contentResolver.call(
-                    uri,
-                    AdbBridgeProvider.METHOD_REGISTER,
-                    null,
-                    registration,
-                )
+                callProvider(authority, AdbBridgeProvider.METHOD_REGISTER, registration)
             } catch (e: Throwable) {
                 fail("Handing the connection over failed (${e.message}).", 5)
             }
@@ -160,6 +155,64 @@ class AdbBridgeStarter {
                 } catch (ignored: NoSuchFieldException) {
                     type = type.superclass
                 }
+            }
+        }
+
+        /**
+         * Call the app's provider the way shell tools do. This process is not an
+         * app, so the context's content resolver has no application thread and
+         * the lookup fails ("Unable to find app for caller"). Ask the activity
+         * manager for the provider directly and call it as the shell package.
+         */
+        private fun callProvider(authority: String, method: String, extras: Bundle?): Bundle? {
+            val pkg = "com.android.shell"
+            try {
+                val binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String::class.java)
+                    .invoke(null, "activity") as android.os.IBinder
+                val am = Class.forName("android.app.IActivityManager\$Stub")
+                    .getMethod("asInterface", android.os.IBinder::class.java)
+                    .invoke(null, binder)!!
+                val getProvider = am.javaClass.methods.first { it.name == "getContentProviderExternal" }
+                val token = android.os.Binder()
+                val holder = (if (getProvider.parameterTypes.size >= 4) {
+                    getProvider.invoke(am, authority, 0, token, "adb-bridge")
+                } else {
+                    getProvider.invoke(am, authority, 0, token)
+                }) ?: throw IllegalStateException("No provider " + authority)
+                val provider = holder.javaClass.getField("provider").get(holder)
+                    ?: throw IllegalStateException("No provider " + authority)
+                val attribution = try {
+                    val builderClass = Class.forName("android.content.AttributionSource\$Builder")
+                    val builder = builderClass.getConstructor(Int::class.javaPrimitiveType)
+                        .newInstance(Process.myUid())
+                    builderClass.getMethod("setPackageName", String::class.java).invoke(builder, pkg)
+                    builderClass.getMethod("build").invoke(builder)
+                } catch (ignored: Throwable) {
+                    null
+                }
+                val calls = provider.javaClass.methods.filter { it.name == "call" }
+                val call = calls.firstOrNull { m ->
+                    m.parameterTypes.any { it.name == "android.content.AttributionSource" }
+                } ?: calls.first()
+                val stringCount = call.parameterTypes.count { it == String::class.java }
+                val strings: List<String?> = when (stringCount) {
+                    3 -> listOf(authority, method, null)
+                    4 -> listOf(pkg, authority, method, null)
+                    else -> listOf(pkg, null, authority, method, null)
+                }
+                var next = 0
+                val args = call.parameterTypes.map { type ->
+                    when {
+                        type == String::class.java -> strings[next++]
+                        type == Bundle::class.java -> extras
+                        type.name == "android.content.AttributionSource" -> attribution
+                        else -> null
+                    }
+                }.toTypedArray()
+                return call.invoke(provider, *args) as Bundle?
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException ?: e
             }
         }
 
