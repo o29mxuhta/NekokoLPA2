@@ -37,6 +37,7 @@ class AdbBridgeStarter {
             }
 
             val context = systemContext()
+            actAsShellPackage(context)
             val authority = packageName + AdbBridgeProvider.AUTHORITY_SUFFIX
             val uri = Uri.parse("content://$authority")
 
@@ -124,6 +125,42 @@ class AdbBridgeStarter {
             val activityThread = Class.forName("android.app.ActivityThread")
             val thread = activityThread.getMethod("systemMain").invoke(null)
             return activityThread.getMethod("getSystemContext").invoke(thread) as Context
+        }
+
+        /**
+         * The system context reports the package "android" as the caller. Newer
+         * Android releases (seen on Android 17) reject that for a shell uid with
+         * "Given calling package android does not match caller's uid 2000", so
+         * present the shell package instead, the way an adb shell caller is
+         * expected to.
+         */
+        private fun actAsShellPackage(context: Context) {
+            val pkg = "com.android.shell"
+            setField(context, "mOpPackageName", pkg)
+            try {
+                val builderClass = Class.forName("android.content.AttributionSource\$Builder")
+                val builder = builderClass.getConstructor(Int::class.javaPrimitiveType)
+                    .newInstance(Process.myUid())
+                builderClass.getMethod("setPackageName", String::class.java).invoke(builder, pkg)
+                setField(context, "mAttributionSource", builderClass.getMethod("build").invoke(builder))
+            } catch (ignored: Throwable) {
+                // Releases without AttributionSource only need the package name.
+            }
+            setField(context.contentResolver, "mPackageName", pkg)
+        }
+
+        private fun setField(target: Any, name: String, value: Any?) {
+            var type: Class<*>? = target.javaClass
+            while (type != null) {
+                try {
+                    val field = type.getDeclaredField(name)
+                    field.isAccessible = true
+                    field.set(target, value)
+                    return
+                } catch (ignored: NoSuchFieldException) {
+                    type = type.superclass
+                }
+            }
         }
 
         private fun fail(message: String, code: Int): Nothing {
