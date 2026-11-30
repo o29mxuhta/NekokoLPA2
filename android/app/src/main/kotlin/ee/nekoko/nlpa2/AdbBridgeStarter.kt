@@ -109,6 +109,18 @@ class AdbBridgeStarter {
          * runs so the handed-over binder is served.
          */
         private fun systemContext(): Context {
+            // Newer Android releases (seen on Android 17) no longer prepare the
+            // calling thread's looper inside systemMain(), which then fails with
+            // "Can't create handler inside thread ... that has not called
+            // Looper.prepare()". Prepare it first; prepareMainLooper() throws
+            // if one is already set, which is fine.
+            if (Looper.myLooper() == null) {
+                try {
+                    Looper.prepareMainLooper()
+                } catch (ignored: Throwable) {
+                    if (Looper.myLooper() == null) Looper.prepare()
+                }
+            }
             val activityThread = Class.forName("android.app.ActivityThread")
             val thread = activityThread.getMethod("systemMain").invoke(null)
             return activityThread.getMethod("getSystemContext").invoke(thread) as Context
